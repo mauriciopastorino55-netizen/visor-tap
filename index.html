@@ -401,6 +401,7 @@
       align-items: center;
       gap: 8px;
       overflow-x: auto;
+      overflow-y: hidden;
       white-space: nowrap;
       -webkit-overflow-scrolling: touch;
       scrollbar-width: thin;
@@ -412,6 +413,42 @@
     #topbar::-webkit-scrollbar-thumb {
       background: var(--border);
       border-radius: 3px;
+    }
+
+    /* ── Auto-ocultar barra superior en PC (cursor arriba para desplegar) y eliminar scroll innecesario ── */
+    @media (hover: hover) and (pointer: fine) {
+      #topbar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        z-index: 180;
+        flex-wrap: wrap;
+        overflow: hidden;
+        white-space: normal;
+        scrollbar-width: none;
+        transform: translateY(-100%);
+        opacity: 0;
+        pointer-events: none;
+        transition: transform 0.2s ease, opacity 0.18s ease;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+      }
+      #topbar::-webkit-scrollbar {
+        display: none;
+      }
+      #topbar.topbar-visible,
+      #topbar:hover,
+      #topbar:focus-within {
+        transform: translateY(0);
+        opacity: 1;
+        pointer-events: auto;
+      }
+      #welcome {
+        min-height: 100vh;
+      }
+      #md-edit-area {
+        min-height: calc(100vh - 68px);
+      }
     }
 
     #topbar-title {
@@ -4102,7 +4139,7 @@
 
 
 
-  function loadFile(file) {
+  function loadFile(file, handle = null) {
     hiddenIndices = [];
     academicIndices = [];
     academicBreaks = [];
@@ -4112,7 +4149,10 @@
     localStorage.removeItem('md-viewer-academic-breaks');
     academicHiddenTitles = [];
     localStorage.removeItem('md-viewer-academic-hidden-titles');
-    fileHandle = null;   /* cargado por input/drop: sin acceso de escritura */
+    fileHandle = handle || null;
+    if (fileHandle) {
+      setLastHandle(fileHandle);
+    }
     const reader = new FileReader();
     reader.onload = e => renderMarkdown(e.target.result, file.name);
     reader.onerror = () => alert('No se pudo leer el archivo.');
@@ -4156,22 +4196,55 @@
     } catch (_) {}
 
     const entries = [];
+    const handlePromises = [];
     try {
       const items = dataTransfer && dataTransfer.items;
       if (items) {
         for (let i = 0; i < items.length; i++) {
           const item = items[i];
           if (!item || item.kind !== 'file') continue;
-          if (typeof item.webkitGetAsEntry !== 'function') continue;
-          try {
-            const entry = item.webkitGetAsEntry();
-            if (entry) entries.push(entry);
-          } catch (_) {}
+          if (typeof item.getAsFileSystemHandle === 'function') {
+            try {
+              const p = item.getAsFileSystemHandle();
+              if (p && typeof p.then === 'function') {
+                handlePromises.push(p.catch(() => null));
+              }
+            } catch (_) {}
+          }
+          if (typeof item.webkitGetAsEntry === 'function') {
+            try {
+              const entry = item.webkitGetAsEntry();
+              if (entry) entries.push(entry);
+            } catch (_) {}
+          }
         }
       }
     } catch (_) {}
 
-    return { directFiles, entries };
+    return { directFiles, entries, handlePromises };
+  }
+
+  async function walkHandleToFiles(handle, relPrefix, out, depth) {
+    if (!handle || depth > 10) return;
+    if (handle.kind === 'file') {
+      try {
+        const file = await handle.getFile();
+        if (file) {
+          file._fsHandle = handle;
+          if (relPrefix) file._relPath = relPrefix + '/' + file.name;
+          out.push(file);
+        }
+      } catch (_) {}
+      return;
+    }
+    if (handle.kind === 'directory' && typeof handle.entries === 'function') {
+      const nextPrefix = relPrefix ? (relPrefix + '/' + handle.name) : handle.name;
+      try {
+        for await (const [, child] of handle.entries()) {
+          await walkHandleToFiles(child, nextPrefix, out, depth + 1);
+        }
+      } catch (_) {}
+    }
   }
 
   async function readAllDirectoryEntries(reader) {
@@ -4250,7 +4323,7 @@
 
   function openDroppedFile(file) {
     if (!file) return;
-    loadFile(file);
+    loadFile(file, file._fsHandle || null);
     closeDropPicker();
   }
 
@@ -4277,7 +4350,7 @@
         btn.className = 'drop-picker-item';
         btn.innerHTML = '<span class="dpi-name"></span><span class="dpi-path"></span>';
         btn.querySelector('.dpi-name').textContent = file.name || 'Documento';
-        btn.querySelector('.dpi-path').textContent = file.webkitRelativePath || file.name || '';
+        btn.querySelector('.dpi-path').textContent = file._relPath || file.webkitRelativePath || file.name || '';
         btn.addEventListener('click', () => openDroppedFile(file));
         list.appendChild(btn);
       }
@@ -4297,10 +4370,33 @@
 
   async function handleDroppedFiles(payload) {
     let files = [];
-    try {
-      files = await collectMarkdownFiles(payload.directFiles || [], payload.entries || []);
-    } catch (_) {
-      files = (payload.directFiles || []).filter(isMarkdownFile);
+
+    /* 1) Intentar File System Access Handles para conservar permiso de escritura directa */
+    if (payload.handlePromises && payload.handlePromises.length) {
+      try {
+        const handles = await Promise.all(payload.handlePromises);
+        const fromHandles = [];
+        for (let i = 0; i < handles.length; i++) {
+          if (handles[i]) await walkHandleToFiles(handles[i], '', fromHandles, 0);
+        }
+        const mdFromHandles = fromHandles.filter(isMarkdownFile);
+        if (mdFromHandles.length) {
+          files = mdFromHandles;
+        } else {
+          files = fromHandles.filter((f) => f && f.name && !/\.[a-z0-9]{1,8}$/i.test(f.name));
+        }
+      } catch (_) {
+        files = [];
+      }
+    }
+
+    /* 2) Fallback clásico (file://, navegadores sin getAsFileSystemHandle, etc.) */
+    if (!files.length) {
+      try {
+        files = await collectMarkdownFiles(payload.directFiles || [], payload.entries || []);
+      } catch (_) {
+        files = (payload.directFiles || []).filter(isMarkdownFile);
+      }
     }
 
     if (!files.length) {
@@ -5949,15 +6045,18 @@
     const bRm = document.getElementById('mark-btn-rm');
     const bDot = document.getElementById('mark-btn-dot');
     const bGap = document.getElementById('mark-btn-gap');
+    const bLet = document.getElementById('mark-btn-let');
+    const bCol = document.getElementById('mark-btn-col');
+    const bDel = document.getElementById('mark-btn-del');
     const rangeOk = markStoredRange && markStoredRange.commonAncestorContainer && markStoredRange.commonAncestorContainer.isConnected;
     const pendingOk = markModeActive && markPendingEl && markPendingEl.isConnected;
     const setShow = (el, on) => { if (el) el.style.display = on ? '' : 'none'; };
     if (pendingOk) {
-      setShow(bBox, false); setShow(bTxt, false); setShow(bCir, false); setShow(bDot, false); setShow(bGap, false); setShow(bRm, true);
+      setShow(bBox, false); setShow(bCol, false); setShow(bTxt, false); setShow(bCir, false); setShow(bDot, false); setShow(bLet, false); setShow(bGap, false); setShow(bDel, false); setShow(bRm, true);
       if (bRm) bRm.textContent = markPendingEl.matches('span.rodear') ? '✕ Quitar rodeado' : '✕ Quitar resaltado';
       fab.classList.add('visible');
     } else if (markModeActive && rangeOk) {
-      setShow(bBox, true); setShow(bTxt, true); setShow(bCir, true); setShow(bDot, true); setShow(bGap, true); setShow(bRm, false);
+      setShow(bBox, true); setShow(bCol, true); setShow(bTxt, true); setShow(bCir, true); setShow(bDot, true); setShow(bLet, true); setShow(bGap, true); setShow(bDel, true); setShow(bRm, false);
       fab.classList.add('visible');
     } else {
       fab.classList.remove('visible');
@@ -6030,7 +6129,7 @@
     if (markPendingEl && markPendingEl.isConnected) {
       removeMarkElement(markPendingEl);
     } else if (markStoredRange) {
-      addMarkFromRange(markStoredRange, (style === 2 || style === 3 || style === 4 || style === 5) ? style : 1);
+      addMarkFromRange(markStoredRange, (style === 2 || style === 3 || style === 4 || style === 5 || style === 6 || style === 7 || style === 8) ? style : 1);
     }
   }
 
@@ -6250,8 +6349,8 @@
     if (!startEl || startEl.closest('pre, .mermaid-wrapper, .is-diagram, .is-tree, svg')) { markFail('No se puede resaltar dentro de bloques de código o diagramas.'); return; }
     const b1 = startEl.closest(blockSel);
     if (!b1) { markFail(); return; }
-    if ((style === 3 || style === 4) && (b1.tagName !== 'P' || b1.closest('li, blockquote'))) {
-      markFail(style === 4 ? 'El espacio se crea solo dentro de un párrafo suelto.' : 'El punto se crea solo sobre texto de un párrafo suelto.');
+    if ((style === 3 || style === 4 || style === 6) && (b1.tagName !== 'P' || b1.closest('li, blockquote'))) {
+      markFail(style === 4 ? 'El espacio se crea solo dentro de un párrafo suelto.' : (style === 6 ? 'La letra se crea solo sobre texto de un párrafo suelto.' : 'El punto se crea solo sobre texto de un párrafo suelto.'));
       return;
     }
 
@@ -6267,7 +6366,7 @@
       if (endEl.closest(blockSel) !== b1) { markFail('Seleccioná dentro de un solo párrafo, ítem o celda.'); return; }
     }
 
-    if (style !== 3 && style !== 4 && Array.from(mdContent.querySelectorAll(MARK_SEL)).some(mk => r2.intersectsNode(mk))) {
+    if (style !== 3 && style !== 4 && style !== 6 && style !== 7 && style !== 8 && Array.from(mdContent.querySelectorAll(MARK_SEL)).some(mk => r2.intersectsNode(mk))) {
       markFail('Esa parte ya está marcada o se superpone con otra marca.');
       return;
     }
@@ -6508,6 +6607,170 @@
       return;
     }
 
+    /* ── Letra (a, b, c…): el fragmento pasa a ser un párrafo propio "a) …"; la letra continúa la serie si el bloque anterior ya es una letra, y si no, empieza en "a" ── */
+    if (style === 6) {
+      const nl = src.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+      const lineStart = start === 0 ? 0 : src.lastIndexOf('\n', start - 1) + 1;
+      let lineEnd = src.indexOf('\n', end);
+      if (lineEnd < 0) lineEnd = src.length;
+      const pre = src.slice(lineStart, start);
+      const post = src.slice(end, lineEnd).replace(/\r$/, '');
+      const frag = src.slice(start, end).replace(/\s*\r?\n\s*/g, ' ').trim();
+      const LET = /^([a-z])\) /;
+
+      let prevBlank = true;
+      if (lineStart > 0) {
+        const prevStart = lineStart >= 2 ? src.lastIndexOf('\n', lineStart - 2) + 1 : 0;
+        prevBlank = src.slice(prevStart, lineStart - 1).trim() === '';
+      }
+      let nextBlank = true;
+      if (lineEnd < src.length) {
+        let nextEnd = src.indexOf('\n', lineEnd + 1);
+        if (nextEnd < 0) nextEnd = src.length;
+        nextBlank = src.slice(lineEnd + 1, nextEnd).trim() === '';
+      }
+
+      /* Letra: mirar el último renglón no vacío anterior (solo si el fragmento arranca su propio renglón) */
+      let letter = 'a';
+      if (!pre.trim()) {
+        const lines = src.slice(0, lineStart).split('\n');
+        let i = lines.length - 1;
+        while (i >= 0 && lines[i].trim() === '') i--;
+        const pm = i >= 0 ? LET.exec(lines[i].replace(/\r$/, '')) : null;
+        if (pm && pm[1] < 'z') letter = String.fromCharCode(pm[1].charCodeAt(0) + 1);
+      }
+
+      let out = '';
+      if (pre.trim()) out += pre.trimEnd() + nl + nl;
+      else if (!prevBlank) out += nl;
+      out += letter + ') ' + frag;
+      if (post.trim()) out += nl + nl + post.trimStart();
+      else if (!nextBlank) out += nl;
+
+      /* Renumerar las letras que siguen (si se insertó en medio de una serie) */
+      let tail = src.slice(lineEnd);
+      if (!post.trim()) {
+        const tl = tail.split('\n');
+        let cur = letter;
+        for (let k = 0; k < tl.length; k++) {
+          if (tl[k].trim() === '') continue;
+          const tm = LET.exec(tl[k]);
+          if (!tm || cur >= 'z') break;
+          cur = String.fromCharCode(cur.charCodeAt(0) + 1);
+          tl[k] = cur + tl[k].slice(1);
+        }
+        tail = tl.join('\n');
+      }
+
+      const letSrc = src.slice(0, lineStart) + out + tail;
+      const textBefore = mdContent.textContent.replace(/\s+/g, '');
+      reRenderContent(letSrc);
+      if (mdContent.textContent.replace(/\s+/g, '').length !== textBefore.length + 2) {
+        reRenderContent(src);
+        window.scrollTo(0, scrollY);
+        markFail('No pude crear la letra sin romper el formato del párrafo. Probá seleccionando una frase completa.');
+        return;
+      }
+      window.scrollTo(0, scrollY);
+      const selLet = window.getSelection();
+      if (selLet) selLet.removeAllRanges();
+      clearMarkState();
+      showToast('Letra ' + letter + ') creada · tocá 💾 para guardar en el archivo');
+      return;
+    }
+
+    /* ── Dos puntos: solo agrega ":" justo después del fragmento, sin fondo ni marca ── */
+    if (style === 7) {
+      if (src[end] === ':') { showToast('Ahí ya hay dos puntos.'); clearMarkState(); return; }
+      const colSrc = src.slice(0, end) + ':' + src.slice(end);
+      const textBefore = mdContent.textContent.replace(/\s+/g, '');
+      reRenderContent(colSrc);
+      if (mdContent.textContent.replace(/\s+/g, '').length !== textBefore.length + 1) {
+        reRenderContent(src);
+        window.scrollTo(0, scrollY);
+        markFail('No pude agregar los dos puntos en ese lugar.');
+        return;
+      }
+      window.scrollTo(0, scrollY);
+      const selCol = window.getSelection();
+      if (selCol) selCol.removeAllRanges();
+      clearMarkState();
+      showToast('Dos puntos agregados · tocá 💾 para guardar en el archivo');
+      return;
+    }
+
+    /* ── Borrar: elimina el fragmento seleccionado del MD ── */
+    if (style === 8) {
+      let dStart = start, dEnd = end;
+      const existingSpans = findMarkSpansInSrc(src);
+      for (let i = 0; i < existingSpans.length; i++) {
+        const sp = existingSpans[i];
+        if (sp.closeStart < 0 || sp.closeEnd < 0) continue;
+        const insideOpen = dStart >= sp.openEnd && dEnd <= sp.closeStart;
+        const wrapsWhole = dStart <= sp.start && dEnd >= sp.closeEnd;
+        const disjoint = dEnd <= sp.start || dStart >= sp.closeEnd;
+        if (insideOpen) {
+          if (src.slice(sp.openEnd, dStart).trim() === '' && src.slice(dEnd, sp.closeStart).trim() === '') {
+            dStart = sp.start;
+            dEnd = sp.closeEnd;
+          }
+        } else if (!wrapsWhole && !disjoint) {
+          markFail('La selección corta una marca a la mitad. Seleccioná todo el tramo o solo dentro de la marca.');
+          return;
+        }
+      }
+
+      const lineStart = dStart === 0 ? 0 : src.lastIndexOf('\n', dStart - 1) + 1;
+      let lineEnd = src.indexOf('\n', dEnd);
+      if (lineEnd < 0) lineEnd = src.length;
+
+      const linePre = src.slice(lineStart, dStart);
+      const linePost = src.slice(dEnd, lineEnd).replace(/\r$/, '');
+      const remainingLine = (linePre + linePost).trim();
+
+      const isOnlyMarker = remainingLine === '' ||
+        (b1.tagName === 'LI' && /^(?:[-*+]|\d+\.)(?:\s+\[[ xX]\])?$/.test(remainingLine)) ||
+        (/^H[1-6]$/.test(b1.tagName) && /^#+$/.test(remainingLine));
+
+      let delSrc;
+      if (isOnlyMarker) {
+        let cutEnd = lineEnd < src.length ? lineEnd + 1 : lineEnd;
+        let beforeLine = src.slice(0, lineStart);
+        let afterLine = src.slice(cutEnd);
+        if (/(?:\r?\n){2}$/.test(beforeLine) && /^\r?\n/.test(afterLine)) {
+          afterLine = afterLine.replace(/^\r?\n/, '');
+        }
+        delSrc = beforeLine + afterLine;
+      } else {
+        let before = src.slice(0, dStart);
+        let after = src.slice(dEnd);
+        if (/[ \t]$/.test(before) && /^[ \t]/.test(after)) {
+          after = after.replace(/^[ \t]+/, '');
+        } else if (/[ \t]$/.test(before) && /^[,.;:?!)\]]/.test(after)) {
+          before = before.replace(/[ \t]+$/, '');
+        } else if ((before === '' || /\n$/.test(before)) && /^[ \t]+/.test(after)) {
+          after = after.replace(/^[ \t]+/, '');
+        }
+        delSrc = before + after;
+      }
+
+      const textBefore = mdContent.textContent.replace(/\s+/g, '');
+      reRenderContent(delSrc);
+      const textAfter = mdContent.textContent.replace(/\s+/g, '');
+      if (textAfter.length >= textBefore.length) {
+        reRenderContent(src);
+        window.scrollTo(0, scrollY);
+        markFail('No pude borrar la selección en ese lugar.');
+        return;
+      }
+      window.scrollTo(0, scrollY);
+      const selDel = window.getSelection();
+      if (selDel) selDel.removeAllRanges();
+      clearMarkState();
+      showToast('Selección borrada · tocá 💾 para guardar en el archivo');
+      return;
+    }
+
     const before = src.slice(0, start);
     const existingSpans = findMarkSpansInSrc(src);
     const hasOverlap = existingSpans.some(sp => {
@@ -6522,7 +6785,7 @@
 
     const openTag = style === 5 ? '<span class="rodear">' : (style === 2 ? '<u>' : '<mark>');
     const closeTag = style === 5 ? '</span>' : (style === 2 ? '</u>' : '</mark>');
-    const newSrc = before + openTag + src.slice(start, end) + closeTag + src.slice(end);
+    const newSrc = before + openTag + src.slice(start, end) + closeTag + '' + src.slice(end);
     reRenderContent(newSrc);
     const mk = mdContent.querySelectorAll(MARK_SEL)[opens];
     if (!mk || !markNorm(mk.textContent).includes(markNorm(selText))) {
@@ -6590,6 +6853,13 @@
 
     if (fileHandle) {
       try {
+        if (typeof fileHandle.queryPermission === 'function') {
+          let perm = await fileHandle.queryPermission({ mode: 'readwrite' });
+          if (perm !== 'granted' && typeof fileHandle.requestPermission === 'function') {
+            perm = await fileHandle.requestPermission({ mode: 'readwrite' });
+          }
+          if (perm !== 'granted') return;
+        }
         const writable = await fileHandle.createWritable();
         await writable.write(textToSave);
         await writable.close();
@@ -6684,7 +6954,11 @@
       exitEditMode();
       reRenderContent(newText);
       window.scrollTo(0, 0);
-      await saveMarkdownFile(newText);
+      if (fileHandle) {
+        await saveMarkdownFile(newText);
+      } else {
+        showToast('Cambios aplicados · tocá 💾 para guardar en el archivo');
+      }
     }
   }
 
@@ -6717,6 +6991,7 @@
     document.getElementById('edit-actionbar').classList.remove('open');
     document.getElementById('btn-edit').style.display = 'inline-block';
     document.getElementById('btn-outline').style.display = 'inline-block';
+    document.getElementById('btn-create').style.display = '';
     btnChangeFile.style.display = 'inline-block';
     document.getElementById('btn-settings').style.display = '';
     document.body.classList.remove('edit-mode');
@@ -8164,6 +8439,79 @@
     }, {passive: true});
   }
 
+  /* ── Auto-ocultar barra superior en PC al acercar el cursor al borde superior ── */
+  (function initDesktopTopbarAutoHide() {
+    const topbarEl = document.getElementById('topbar');
+    if (!topbarEl || !window.matchMedia) return;
+    const desktopMQ = window.matchMedia('(hover: hover) and (pointer: fine)');
+    const TRIGGER_Y = 20;
+    const HIDE_BUFFER = 14;
+    const HIDE_DELAY_MS = 180;
+    let hideTimer = null;
+
+    function showBar() {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+      topbarEl.classList.add('topbar-visible');
+    }
+
+    function scheduleHide(delay = HIDE_DELAY_MS) {
+      if (hideTimer) return;
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
+        if (!topbarEl.matches(':hover') && !topbarEl.matches(':focus-within')) {
+          topbarEl.classList.remove('topbar-visible');
+        }
+      }, delay);
+    }
+
+    document.addEventListener('mousemove', (e) => {
+      if (!desktopMQ.matches) return;
+      if (e.clientY <= TRIGGER_Y) {
+        showBar();
+        return;
+      }
+      if (topbarEl.classList.contains('topbar-visible')) {
+        const rect = topbarEl.getBoundingClientRect();
+        if (e.clientY <= rect.bottom + HIDE_BUFFER) {
+          if (hideTimer) {
+            clearTimeout(hideTimer);
+            hideTimer = null;
+          }
+        } else {
+          scheduleHide();
+        }
+      }
+    }, { passive: true });
+
+    topbarEl.addEventListener('mouseenter', () => {
+      if (!desktopMQ.matches) return;
+      showBar();
+    });
+
+    topbarEl.addEventListener('mouseleave', () => {
+      if (!desktopMQ.matches) return;
+      scheduleHide();
+    });
+
+    document.addEventListener('mouseleave', () => {
+      if (!desktopMQ.matches) return;
+      scheduleHide(220);
+    });
+
+    desktopMQ.addEventListener?.('change', (ev) => {
+      if (!ev.matches) {
+        if (hideTimer) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
+        }
+        topbarEl.classList.remove('topbar-visible');
+      }
+    });
+  })();
+
   /* ── PWA: registrar Service Worker ── */
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -8211,10 +8559,13 @@
 </script>
 <div id="mark-fab" onmousedown="event.preventDefault()">
   <button id="mark-btn-box" onclick="applyMarkAction(1)">🖊️ Fondo</button>
+  <button id="mark-btn-col" onclick="applyMarkAction(7)"><b>:</b> Dos puntos</button>
   <button id="mark-btn-txt" onclick="applyMarkAction(2)"><span class="mark-u">S</span> Subr.</button>
   <button id="mark-btn-cir" onclick="applyMarkAction(5)"><span class="mark-o"></span> Rodear</button>
   <button id="mark-btn-dot" onclick="applyMarkAction(3)">• Punto</button>
+  <button id="mark-btn-let" onclick="applyMarkAction(6)"><b>a)</b> Letra</button>
   <button id="mark-btn-gap" onclick="applyMarkAction(4)">↵ Espacio</button>
+  <button id="mark-btn-del" class="rm" onclick="applyMarkAction(8)">🗑 Borrar</button>
   <button id="mark-btn-rm" class="rm" onclick="applyMarkAction(0)">✕ Quitar resaltado</button>
 </div>
 </body>

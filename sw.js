@@ -1,4 +1,4 @@
-const CACHE_NAME = 'visor-tap-v14';
+const CACHE_NAME = 'visor-tap-v19';
 const ASSETS = [
   './index.html',
   './manifest.json',
