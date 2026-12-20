@@ -3017,7 +3017,10 @@
       <div class="wm-drop-title">Arrastrá acá tus archivos <b>.md</b></div>
       <div class="wm-drop-sub">También podés soltar una carpeta o varios documentos y elegir cuál abrir</div>
       <div class="wm-drop-or">— o —</div>
-      <button class="btn-primary" onclick="triggerFileInput()">Elegir archivo</button>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+        <button class="btn-primary" onclick="triggerFileInput()">Elegir archivo</button>
+        <button class="btn-primary" id="btn-reopen-last" style="display:none;background:transparent;border:1px solid var(--accent);color:var(--accent);" onclick="reopenLastHandle()">Reabrir último</button>
+      </div>
     </div>
     <div class="wm-hint">Personalizá la lectura desde <b>⚙ Ajustes</b>: temas, tipografías y <b>estilos</b> que colorean títulos, viñetas, citas y tablas para jerarquizar lo que estudiás.</div>
   </div>
@@ -4078,7 +4081,7 @@
     if (!isMobile && 'showOpenFilePicker' in window) {
       try {
         const pickerOptions = {
-          types: [{ description: 'Markdown', accept: { 'text/*': ['.md', '.markdown', '.txt'] } }]
+          types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown'], 'text/plain': ['.txt'] } }]
         };
         try {
           const lastHandle = await getLastHandle();
@@ -4114,6 +4117,7 @@
 
         const file = await handle.getFile();
         renderMarkdown(await file.text(), file.name);
+        showToast('Abierto — se guardará en el mismo archivo');
         return;
       } catch(e) {
         if (e.name === 'AbortError') return;
@@ -4139,6 +4143,61 @@
 
 
 
+  async function refreshReopenLastButton() {
+    const btn = document.getElementById('btn-reopen-last');
+    if (!btn) return;
+    const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    if (isMobile || !('showOpenFilePicker' in window)) {
+      btn.style.display = 'none';
+      return;
+    }
+    try {
+      const lastHandle = await getLastHandle();
+      if (lastHandle && lastHandle.kind === 'file') {
+        btn.style.display = '';
+        btn.title = 'Reabrir ' + (lastHandle.name || 'último archivo');
+      } else {
+        btn.style.display = 'none';
+      }
+    } catch (_) {
+      btn.style.display = 'none';
+    }
+  }
+
+  async function reopenLastHandle() {
+    try {
+      const h = await getLastHandle();
+      if (!h || h.kind !== 'file') {
+        showToast('No hay archivo reciente disponible');
+        refreshReopenLastButton();
+        return;
+      }
+      if (typeof h.requestPermission === 'function') {
+        const perm = await h.requestPermission({ mode: 'readwrite' });
+        if (perm !== 'granted') {
+          showToast('Permiso denegado');
+          return;
+        }
+      }
+      hiddenIndices = [];
+      academicIndices = [];
+      academicBreaks = [];
+      currentWordList = [];
+      localStorage.removeItem('md-viewer-hidden-indices');
+      localStorage.removeItem('md-viewer-academic-indices');
+      localStorage.removeItem('md-viewer-academic-breaks');
+      academicHiddenTitles = [];
+      localStorage.removeItem('md-viewer-academic-hidden-titles');
+      fileHandle = h;
+      setLastHandle(h);
+      const file = await h.getFile();
+      renderMarkdown(await file.text(), file.name);
+      showToast('Reabierto — se guardará en el mismo archivo');
+    } catch (_) {
+      showToast('No se pudo reabrir — usá Elegir archivo');
+    }
+  }
+
   function loadFile(file, handle = null) {
     hiddenIndices = [];
     academicIndices = [];
@@ -4154,7 +4213,12 @@
       setLastHandle(fileHandle);
     }
     const reader = new FileReader();
-    reader.onload = e => renderMarkdown(e.target.result, file.name);
+    reader.onload = e => {
+      renderMarkdown(e.target.result, file.name);
+      if (fileHandle) {
+        showToast('Abierto — se guardará en el mismo archivo');
+      }
+    };
     reader.onerror = () => alert('No se pudo leer el archivo.');
     reader.readAsText(file, 'UTF-8');
   }
@@ -4705,6 +4769,7 @@
     exitMarkMode();
     btnHome.style.display = 'none';
     document.getElementById('btn-create').style.display = 'inline-block';
+    refreshReopenLastButton();
   }
 
   /* ══ Vista de esquema ══ */
@@ -6851,6 +6916,17 @@
       textToSave = textToSave.trimEnd() + '\n\n<!-- visor-academic-hidden-titles: ' + JSON.stringify(academicHiddenTitles).replace(/>/g, '\\u003e') + ' -->\n';
     }
 
+    /* Si el documento fue restaurado desde localStorage sin fileHandle,
+       intentar reconectar el último handle guardado en IndexedDB si coincide el nombre */
+    if (!fileHandle && currentFilename) {
+      try {
+        const lastHandle = await getLastHandle();
+        if (lastHandle && lastHandle.kind === 'file' && lastHandle.name === currentFilename) {
+          fileHandle = lastHandle;
+        }
+      } catch (_) {}
+    }
+
     if (fileHandle) {
       try {
         if (typeof fileHandle.queryPermission === 'function') {
@@ -6858,7 +6934,10 @@
           if (perm !== 'granted' && typeof fileHandle.requestPermission === 'function') {
             perm = await fileHandle.requestPermission({ mode: 'readwrite' });
           }
-          if (perm !== 'granted') return;
+          if (perm !== 'granted') {
+            showToast('Permiso denegado — sin guardar');
+            return;
+          }
         }
         const writable = await fileHandle.createWritable();
         await writable.write(textToSave);
@@ -6866,11 +6945,40 @@
         showToast('✓ Guardado en el archivo');
         return;
       } catch(e) {
-        if (e.name === 'AbortError') return;   /* usuario denegó permiso de escritura */
-        /* otro error: caer a descarga */
+        if (e.name === 'AbortError') return;   /* usuario canceló/denegó */
+        /* otro error (ej. archivo movido o handle inválido): liberar vínculo y continuar */
+        fileHandle = null;
       }
     }
-    /* Fallback: descargar el archivo modificado */
+
+    /* En escritorio sin handle (ej. sesión restaurada sin vínculo en IndexedDB):
+       vincular una sola vez vía showSaveFilePicker para sobrescribir directo después */
+    const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    if (!isMobile && 'showSaveFilePicker' in window) {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: currentFilename || 'documento.md',
+          types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown'], 'text/plain': ['.txt'] } }]
+        });
+        const writable = await handle.createWritable();
+        await writable.write(textToSave);
+        await writable.close();
+        fileHandle = handle;
+        setLastHandle(handle);
+        if (handle.name && handle.name !== currentFilename) {
+          currentFilename = handle.name;
+          topbarTitle.textContent = currentFilename;
+          document.title = `${currentFilename} · Visor MD`;
+          saveLastDoc();
+        }
+        showToast('✓ Guardado y vinculado al archivo');
+        return;
+      } catch(e) {
+        if (e.name === 'AbortError') return;
+      }
+    }
+
+    /* Fallback (móvil o navegadores sin File System Access API): descargar */
     const blob = new Blob([textToSave], { type: 'text/plain;charset=utf-8' });
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement('a');
@@ -7312,11 +7420,19 @@
     localStorage.setItem('md-viewer-settings-trans', mode);
   }
 
-  /* Cerrar con Escape */
+  /* Atajos de teclado: Escape y Ctrl+S */
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       if (document.body.classList.contains('edit-mode')) cancelEdit();
       else closeSettings();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (document.body.classList.contains('edit-mode')) {
+        e.preventDefault();
+        applyEdit();
+      } else if (currentMarkdown) {
+        e.preventDefault();
+        saveMarkdownFile(currentMarkdown);
+      }
     }
   });
 
@@ -7395,6 +7511,16 @@
     if (!saved || !saved.text) return false;
     fileHandle = null;
     renderMarkdown(saved.text, saved.name || 'Documento');
+    /* Si ya hay permiso concedido para el último handle del mismo archivo, reconectarlo en silencio */
+    (async () => {
+      try {
+        const lastHandle = await getLastHandle();
+        if (lastHandle && lastHandle.kind === 'file' && lastHandle.name === currentFilename && typeof lastHandle.queryPermission === 'function') {
+          const perm = await lastHandle.queryPermission({ mode: 'readwrite' });
+          if (perm === 'granted') fileHandle = lastHandle;
+        }
+      } catch (_) {}
+    })();
     const y = parseInt(localStorage.getItem('md-viewer-lastscroll')) || 0;
     if (y > 0) {
       requestAnimationFrame(() => setTimeout(() => window.scrollTo(0, y), 60));
@@ -7826,6 +7952,7 @@
 
     /* Reabrir el último documento, si lo hay */
     restoreLastDoc();
+    refreshReopenLastButton();
 
     /* Cargar palabras a ocultar */
     loadHiddenWords();
